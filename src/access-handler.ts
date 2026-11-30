@@ -1,4 +1,4 @@
-import { Buffer } from "node:buffer";
+import { createRemoteJWKSet, jwtVerify } from "jose";
 import type { AuthRequest, OAuthHelpers } from "@cloudflare/workers-oauth-provider";
 import {
 	addApprovedClient,
@@ -136,44 +136,48 @@ export async function handleAccessRequest(
 			return new Response("Invalid OAuth request data", { status: 400 });
 		}
 
-		// Exchange the code for an access token, including the PKCE verifier
-		const [accessToken, idToken, errResponse] = await fetchUpstreamAuthToken({
-			client_id: env.ACCESS_CLIENT_ID,
-			client_secret: env.ACCESS_CLIENT_SECRET,
-			code: searchParams.get("code") ?? undefined,
-			redirect_uri: new URL("/callback", request.url).href,
-			upstream_url: env.ACCESS_TOKEN_URL,
-			code_verifier: codeVerifier,
-		});
-		if (errResponse) {
-			return errResponse;
+		try {
+			// Exchange the code for an access token, including the PKCE verifier
+			const [accessToken, idToken, errResponse] = await fetchUpstreamAuthToken({
+				client_id: env.ACCESS_CLIENT_ID,
+				client_secret: env.ACCESS_CLIENT_SECRET,
+				code: searchParams.get("code") ?? undefined,
+				redirect_uri: new URL("/callback", request.url).href,
+				upstream_url: env.ACCESS_TOKEN_URL,
+				code_verifier: codeVerifier,
+			});
+			if (errResponse) {
+				return errResponse;
+			}
+
+			const idTokenClaims = await verifyToken(env, idToken);
+			const user = {
+				email: idTokenClaims.email,
+				name: idTokenClaims.name,
+				sub: idTokenClaims.sub,
+			};
+
+			// Return back to the MCP client a new token
+			const { redirectTo } = await env.OAUTH_PROVIDER.completeAuthorization({
+				metadata: {
+					label: user.name,
+				},
+				// This will be available through getMcpAuthContext() in MCP handlers.
+				props: {
+					accessToken,
+					email: user.email,
+					login: user.sub,
+					name: user.name,
+				} as Props,
+				request: oauthReqInfo,
+				scope: oauthReqInfo.scope,
+				userId: user.sub,
+			});
+
+			return Response.redirect(redirectTo, 302);
+		} catch {
+			return new OAuthError("invalid_grant", "Access authentication failed", 400).toResponse();
 		}
-
-		const idTokenClaims = await verifyToken(env, idToken);
-		const user = {
-			email: idTokenClaims.email,
-			name: idTokenClaims.name,
-			sub: idTokenClaims.sub,
-		};
-
-		// Return back to the MCP client a new token
-		const { redirectTo } = await env.OAUTH_PROVIDER.completeAuthorization({
-			metadata: {
-				label: user.name,
-			},
-			// This will be available through getMcpAuthContext() in MCP handlers.
-			props: {
-				accessToken,
-				email: user.email,
-				login: user.sub,
-				name: user.name,
-			} as Props,
-			request: oauthReqInfo,
-			scope: oauthReqInfo.scope,
-			userId: user.sub,
-		});
-
-		return Response.redirect(redirectTo, 302);
 	}
 
 	return new Response("Not Found", { status: 404 });
@@ -201,74 +205,52 @@ async function redirectToAccess(
 	return new Response(null, { headers, status: 302 });
 }
 
-/**
- * Helper to get the Access public keys from the certs endpoint
- */
-async function fetchAccessPublicKey(env: Env, kid: string) {
-	if (!env.ACCESS_JWKS_URL) {
-		throw new Error("access jwks url not provided");
-	}
-	// TODO: cache this
-	const resp = await fetch(env.ACCESS_JWKS_URL);
-	const keys = (await resp.json()) as {
-		keys: (JsonWebKey & { kid: string })[];
-	};
-	const jwk = keys.keys.filter((key) => key.kid === kid)[0];
-	const key = await crypto.subtle.importKey(
-		"jwk",
-		jwk,
-		{
-			hash: "SHA-256",
-			name: "RSASSA-PKCS1-v1_5",
-		},
-		false,
-		["verify"],
-	);
-	return key;
-}
+// Reuse the remote resolver so jose can cache keys and refresh them on rotation.
+let jwksUrl: string | undefined;
+let jwks: ReturnType<typeof createRemoteJWKSet> | undefined;
 
-/**
- * Parse a JWT into its respective pieces. Does not do any validation other than form checking.
- */
-function parseJWT(token: string) {
-	const tokenParts = token.split(".");
-
-	if (tokenParts.length !== 3) {
-		throw new Error("token must have 3 parts");
-	}
-
-	return {
-		data: `${tokenParts[0]}.${tokenParts[1]}`,
-		header: JSON.parse(Buffer.from(tokenParts[0], "base64url").toString()),
-		payload: JSON.parse(Buffer.from(tokenParts[1], "base64url").toString()),
-		signature: tokenParts[2],
-	};
-}
-
-/**
- * Validates the provided token using the Access public key set
- */
 async function verifyToken(env: Env, token: string) {
-	const jwt = parseJWT(token);
-	const key = await fetchAccessPublicKey(env, jwt.header.kid);
-
-	const verified = await crypto.subtle.verify(
-		"RSASSA-PKCS1-v1_5",
-		key,
-		Buffer.from(jwt.signature, "base64url"),
-		Buffer.from(jwt.data),
-	);
-
-	if (!verified) {
-		throw new Error("failed to verify token");
+	if (!nonEmptyString(env.ACCESS_ISSUER) || !nonEmptyString(env.ACCESS_CLIENT_ID)) {
+		throw new Error("Missing OIDC configuration");
 	}
+	if (!jwks || jwksUrl !== env.ACCESS_JWKS_URL) {
+		jwks = createRemoteJWKSet(new URL(env.ACCESS_JWKS_URL));
+		jwksUrl = env.ACCESS_JWKS_URL;
+	}
+	const resolveKey = jwks;
+	const { payload } = await jwtVerify(token, async (header, token) => {
+		if (!nonEmptyString(header.kid)) throw new Error("Missing key ID");
+		return resolveKey(header, token);
+	}, {
+		algorithms: ["RS256"],
+		issuer: env.ACCESS_ISSUER,
+		audience: env.ACCESS_CLIENT_ID,
+		requiredClaims: ["iss", "aud", "exp", "iat", "sub", "email"],
+		clockTolerance: 30,
+	});
 
-	const claims = jwt.payload;
 	const now = Math.floor(Date.now() / 1000);
-	// Validate expiration
-	if (claims.exp < now) {
-		throw new Error("expired token");
+	if (typeof payload.iat !== "number" || !Number.isFinite(payload.iat) || payload.iat > now + 30 ||
+		!Number.isFinite(payload.exp) ||
+		(payload.nbf !== undefined && !Number.isFinite(payload.nbf))) {
+		throw new Error("Invalid token time");
 	}
+	if (Array.isArray(payload.aud) &&
+		(!payload.aud.every(nonEmptyString) ||
+			(payload.aud.length > 1 && payload.azp !== env.ACCESS_CLIENT_ID))) {
+		throw new Error("Invalid audience");
+	}
+	if (payload.azp !== undefined && payload.azp !== env.ACCESS_CLIENT_ID) {
+		throw new Error("Invalid authorized party");
+	}
+	if (!nonEmptyString(payload.sub) || !nonEmptyString(payload.email) ||
+		(payload.name !== undefined && !nonEmptyString(payload.name))) {
+		throw new Error("Invalid identity");
+	}
+	// OIDC profile claims are optional; use the validated email when name is absent.
+	return { sub: payload.sub, email: payload.email, name: payload.name ?? payload.email };
+}
 
-	return claims;
+function nonEmptyString(value: unknown): value is string {
+	return typeof value === "string" && value.trim().length > 0;
 }

@@ -128,7 +128,7 @@ totalCal = 实际摄入克数 / 100 × ntr.cal
 
 ## API 文档快照
 
-[xunji-all-skills_20261023.md](./xunji-all-skills_20261023.md) 是从训记 App 导出的完整 skill／Open API 说明快照，包含本项目没有实现的写入和模板接口。保留该文件只为核对官方接口，不表示这些能力已被实现或授权。
+[xunji-all-skills_20261023.md](./docs/xunji-all-skills_20261023.md) 是从训记 App 导出的完整 skill／Open API 说明快照，包含本项目没有实现的写入和模板接口。保留该文件只为核对官方接口，不表示这些能力已被实现或授权。
 
 本项目只需要：
 
@@ -169,7 +169,12 @@ https://<worker-name>.<subdomain>.workers.dev/callback
 | `ACCESS_TOKEN_URL` | OIDC Token endpoint |
 | `ACCESS_AUTHORIZATION_URL` | OIDC Authorization endpoint |
 | `ACCESS_JWKS_URL` | OIDC JWKS endpoint |
+| `ACCESS_ISSUER` | Access for SaaS OIDC 配置或 discovery 元数据中的完整 issuer，必须精确匹配 |
 | `COOKIE_ENCRYPTION_KEY` | 高强度随机密钥 |
+
+`ACCESS_ISSUER` 必须来自可信的 Access for SaaS 配置或 OIDC discovery 元数据，不能从待验证 Token 推导，也不要用 Token/JWKS endpoint 代替。尾部斜杠等差异会导致校验失败。已有部署升级前必须新增此 Worker Secret；本地填入 `.dev.vars`。
+
+ID Token 使用 `jose` 和配置的远程 JWKS 校验，只接受 `RS256` 和存在且匹配的 `kid`。校验 issuer、包含 `ACCESS_CLIENT_ID` 的 audience（字符串或字符串数组）；多 audience 时必须有匹配的 `azp`，单 audience 若有 `azp` 也必须匹配。`exp`、`iat` 必填，`nbf` 可选，时间允许 30 秒偏差；拒绝超出偏差的过期、尚未生效或未来签发 Token。`sub`、`email` 必须为非空字符串；`name` 可省略并回退至 email，提供时必须为非空字符串。认证失败统一返回安全错误，不返回或记录 Token、身份数据或上游错误正文。
 
 #### 获取训记 API Key
 
@@ -243,9 +248,9 @@ npx wrangler deploy --dry-run
 
 本项目基于 Cloudflare 官方的 [remote-mcp-cf-access 示例](https://github.com/cloudflare/ai/tree/e64009349c9af37cd3820a16ff4448103148b0f1/demos/remote-mcp-cf-access) 开发，保留其 MIT 许可证和 `Copyright (c) 2025 Cloudflare, Inc.` 声明；本项目新增代码的版权署名为 `Copyright (c) 2026 loke-duan`。
 
-第三方依赖遵循各自许可证。[训记 API 文档快照](./xunji-all-skills_20261023.md) 不纳入本项目的 MIT 授权，相关权利归原权利人所有。代码许可不授予训记 API 或 Cloudflare 服务的访问权限，使用者仍需自行配置凭据并遵守相关服务条款。
+第三方依赖遵循各自许可证。[训记 API 文档快照](./docs/xunji-all-skills_20261023.md) 不纳入本项目的 MIT 授权，相关权利归原权利人所有。代码许可不授予训记 API 或 Cloudflare 服务的访问权限，使用者仍需自行配置凭据并遵守相关服务条款。
 
 ## 参考资料
 
 - [Cloudflare：Secure MCP servers](https://developers.cloudflare.com/cloudflare-one/access-controls/ai-controls/secure-mcp-servers/)
-- [训记 App skill／Open API 说明（2026-10-23）](./xunji-all-skills_20261023.md)
+- [训记 App skill／Open API 说明（2026-10-23）](./docs/xunji-all-skills_20261023.md)
