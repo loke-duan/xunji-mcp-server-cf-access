@@ -869,51 +869,34 @@ export async function fetchUpstreamAuthToken(params: {
 	redirect_uri: string;
 	code_verifier: string;
 }): Promise<[string, string, null] | [null, null, Response]> {
-	if (!params.code) {
-		return [null, null, new Response("Missing authorization code", { status: 400 })];
+	try {
+		if (!params.code) throw new Error("Missing authorization code");
+		const response = await fetch(params.upstream_url, {
+			method: "POST",
+			redirect: "manual",
+			headers: {
+				"Content-Type": "application/x-www-form-urlencoded",
+				Accept: "application/json",
+			},
+			body: new URLSearchParams({
+				client_id: params.client_id,
+				client_secret: params.client_secret,
+				code: params.code,
+				grant_type: "authorization_code",
+				redirect_uri: params.redirect_uri,
+				code_verifier: params.code_verifier,
+			}).toString(),
+		});
+		if (!response.ok) throw new Error("Token exchange failed");
+		const body = await response.json() as { access_token?: unknown; id_token?: unknown };
+		if (typeof body?.access_token !== "string" || !body.access_token.trim() ||
+			typeof body?.id_token !== "string" || !body.id_token.trim()) {
+			throw new Error("Invalid token response");
+		}
+		return [body.access_token, body.id_token, null];
+	} catch {
+		return [null, null, new OAuthError("invalid_grant", "Access authentication failed", 400).toResponse()];
 	}
-
-	const data = new URLSearchParams({
-		client_id: params.client_id,
-		client_secret: params.client_secret,
-		code: params.code,
-		grant_type: "authorization_code",
-		redirect_uri: params.redirect_uri,
-		code_verifier: params.code_verifier,
-	});
-
-	const response = await fetch(params.upstream_url, {
-		method: "POST",
-		headers: {
-			"Content-Type": "application/x-www-form-urlencoded",
-			Accept: "application/json",
-		},
-		body: data.toString(),
-	});
-
-	if (!response.ok) {
-		const errorText = await response.text();
-		return [
-			null,
-			null,
-			new Response(`Failed to exchange code for token: ${errorText}`, {
-				status: response.status,
-			}),
-		];
-	}
-
-	const body = (await response.json()) as any;
-
-	const accessToken = body.access_token as string;
-	if (!accessToken) {
-		return [null, null, new Response("Missing access token", { status: 400 })];
-	}
-
-	const idToken = body.id_token as string;
-	if (!idToken) {
-		return [null, null, new Response("Missing id token", { status: 400 })];
-	}
-	return [accessToken, idToken, null];
 }
 
 /**

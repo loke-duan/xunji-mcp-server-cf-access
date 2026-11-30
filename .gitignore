@@ -170,3 +170,6 @@ dist
 
 .dev.vars
 .wrangler/
+
+# Local analysis, test logs and build artifacts
+.local/
