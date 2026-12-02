@@ -1,10 +1,13 @@
+import { cachedFood } from "./xunji-food-cache.ts";
 import { withFoodCalories } from "./food-calories.ts";
 import { trainingDescription, foodDescription, latestTrainingDescription } from "./tool-descriptions.ts";
 import type { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import { gunzipSync } from "node:zlib";
+import { cacheEligible, trainingParamsKey, validTraining, readCache, writeCache, redactCredentials } from "./xunji-cache.ts";
 
 export interface XunjiEnv {
+	"xunji-mcp-d1"?: D1Database;
 	XUNJI_TRAIN_API_KEY?: string;
 	XUNJI_FOOD_API_KEY?: string;
 }
@@ -51,6 +54,15 @@ export async function getFood(
 	if (parsed.data.start_date < earliest || parsed.data.end_date > latest) {
 		return failure(`XUNJI_FOOD_RANGE: Query dates must be between ${earliest} and ${latest}.`);
 	}
+	const result = await cachedFood(bindings["xunji-mcp-d1"], parsed.data, now,
+		request => fetchFood(bindings, request, fetcher), { minDate: earliest, maxDate: latest });
+	if (!("res" in result)) return result;
+	return { content: [{ type: "text" as const, text: JSON.stringify({
+		start_date: parsed.data.start_date, end_date: parsed.data.end_date, res: withFoodCalories(result.res),
+	}) }] };
+}
+
+async function fetchFood(bindings: XunjiEnv, input: z.output<typeof foodInput>, fetcher: typeof fetch) {
 	const key = bindings.XUNJI_FOOD_API_KEY?.trim();
 	if (!key) return failure("Configure the XUNJI_FOOD_API_KEY Worker secret before querying food records.");
 	if (!/^[\x21-\x7e]+$/.test(key)) return failure("XUNJI_FOOD_KEY_FORMAT: Store only the raw food API key without spaces, control characters or non-ASCII characters.");
@@ -59,7 +71,7 @@ export async function getFood(
 		const response = await fetcher("https://eatings.xunjiapp.cn/open/food/query_gzip", {
 			method: "POST",
 			headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" },
-			body: JSON.stringify(parsed.data),
+			body: JSON.stringify(input),
 			redirect: "manual", signal: AbortSignal.timeout(20_000),
 		});
 		if ([301, 302, 303, 307, 308].includes(response.status)) return failure(`XUNJI_FOOD_REDIRECT: HTTP ${response.status}; redirect was not followed.`);
@@ -82,8 +94,7 @@ export async function getFood(
 			if (/仅VIP可用/.test(message)) return failure("XUNJI_FOOD_VIP: This API requires VIP membership.");
 			return failure("XUNJI_FOOD_RESPONSE: Expected success:true and res from the food API.");
 		}
-		const text = JSON.stringify({ start_date: parsed.data.start_date, end_date: parsed.data.end_date, res: withFoodCalories(result.res) }).split(key).join("[REDACTED]");
-		return { content: [{ type: "text" as const, text }] };
+		return { res: redactCredentials(result.res, Object.values(bindings).filter(value => typeof value === "string")) };
 	} catch (error) {
 		const timeout = error instanceof Error && ["TimeoutError", "AbortError"].includes(error.name);
 		return failure(`XUNJI_FOOD_${timeout ? "TIMEOUT" : "FAILURE"}: Failed during ${stage}. No changes were made.`);
@@ -98,9 +109,19 @@ export async function getTraining(
 	bindings: XunjiEnv,
 	input: z.input<typeof trainingInput>,
 	fetcher: typeof fetch = fetch,
+	now: Date = new Date(),
 ) {
 	const parsed = trainingInput.safeParse(input);
 	if (!parsed.success) return failure("Invalid training date or options. Use YYYY-MM-DD.");
+	const db = bindings["xunji-mcp-d1"];
+	const historical = cacheEligible(parsed.data.datestr, now);
+	const params = trainingParamsKey(parsed.data.include_full_data);
+	if (historical) {
+		const cached = await readCache(db, "training", parsed.data.datestr, params,
+			value => validTraining(value, parsed.data.datestr, parsed.data.include_full_data));
+		if (cached !== undefined) return { content: [{ type: "text" as const,
+			text: JSON.stringify({ datestr: parsed.data.datestr, res: cached }) }] };
+	}
 	const key = bindings.XUNJI_TRAIN_API_KEY?.trim();
 	if (!key) return failure("Configure the XUNJI_TRAIN_API_KEY Worker secret before querying training.");
 	if (!/^[\x21-\x7e]+$/.test(key)) {
@@ -152,9 +173,11 @@ export async function getTraining(
 			if (/仅VIP可用/.test(errorText)) return failure("Xunji requires VIP membership for this API.");
 			return failure("Xunji did not return res.trains. Check the training key and API access.");
 		}
-		// Return only API data, never request credentials. Redact even if an upstream field echoes the key.
-		const text = JSON.stringify({ datestr: parsed.data.datestr, res: result.res })
-			.split(key).join("[REDACTED]");
+		const res = redactCredentials(result.res, Object.values(bindings).filter(value => typeof value === "string"));
+		if (historical && validTraining(res, parsed.data.datestr, parsed.data.include_full_data)) {
+			await writeCache(db, "training", parsed.data.datestr, params, res, now);
+		}
+		const text = JSON.stringify({ datestr: parsed.data.datestr, res });
 		return { content: [{ type: "text" as const, text }] };
 	} catch (error) {
 		// Report only fixed categories, never the exception message (it may contain
@@ -173,6 +196,7 @@ export async function getLatestTraining(
 	bindings: XunjiEnv,
 	input: z.input<typeof latestTrainingInput>,
 	fetcher: typeof fetch = fetch,
+	now: Date = new Date(),
 ) {
 	const parsed = latestTrainingInput.safeParse(input);
 	if (!parsed.success) return failure("XUNJI_LATEST_INPUT: Use a valid as_of_date (YYYY-MM-DD) and boolean include_full_data.");
@@ -186,7 +210,7 @@ export async function getLatestTraining(
 	for (let offset = 0; offset < 7; offset++) {
 		const datestr = dateAt(offset);
 		checked_dates.push(datestr);
-		const result = await getTraining(bindings, { datestr, include_full_data: parsed.data.include_full_data }, fetcher);
+		const result = await getTraining(bindings, { datestr, include_full_data: parsed.data.include_full_data }, fetcher, now);
 		if ("isError" in result && result.isError) {
 			return failure(JSON.stringify({ ...range, checked_dates, failed_date: datestr,
 				search_complete: false, error: result.content[0].text }));
