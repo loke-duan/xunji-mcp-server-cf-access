@@ -29,7 +29,7 @@
 
 连接 MCP 服务并完成 Cloudflare Access 登录后，ChatGPT 可通过 `tools/list` 获取四个工具的用途、参数、结果解释和错误处理规则；不需要先读取本仓库的 skill 快照，也不需要在聊天中提供 API Key。原 API 文档仅作为开发参考，不是运行时依赖。
 
-调用所需信息直接放在工具描述和参数 Schema 中，不依赖额外的 Resource、Prompt 或服务级说明。工具名称、认证方式和成功返回数据格式保持兼容。服务端继续负责参数校验、只读接口访问和凭据保护；描述中的复用结果、限频等待和分析规则用于指导客户端，不代表服务端新增了缓存或自动翻页。
+调用所需信息直接放在工具描述和参数 Schema 中，不依赖额外的 Resource、Prompt 或服务级说明。工具名称、认证方式和成功返回数据格式保持兼容。服务端继续负责参数校验、只读接口访问和凭据保护；训练和饮食使用下述历史缓存，客户端仍需遵守结果复用、限频等待和分析规则，服务端不自动翻页。
 
 示例问题：
 
@@ -116,12 +116,40 @@ totalCal = 实际摄入克数 / 100 × ntr.cal
 
 身体指标属于个人健康数据，调用方应谨慎描述趋势，不应据此进行医疗诊断。
 
+## 历史数据缓存
+
+训练及饮食按需使用 Cloudflare D1，身体数据保持实时上游查询。边界固定按服务端 **Asia/Shanghai** 日期计算：T-0、T-1、T-2 查询上游，**T-3 当天及更早**允许缓存。例如上海日期为 12 月 2 日时，11 月 29 日及更早允许缓存；latest training 的 `as_of_date` 不决定缓存边界。
+
+每行保存一个日期、数据类型和有效参数版本的完整业务 JSON；训练的完整数据选项和饮食的明细选项分别隔离。`fetched_at` 为 Unix 毫秒，仅供排查。不设置 TTL，不预先同步，也不自动更新或删除历史缓存；正常空结果也会缓存。训练保存完整 `res`；饮食保存每日对象，无记录日保存 JSON `null`，区别于不存在缓存行。`totalCal` 等本地派生字段在读取后计算，不存储派生结果，上游原有字段及每日汇总保留。
+
+饮食合并连续的实时日期和未命中日期回源，按日期升序合并每日对象；已验证的 v1 范围字段为 `schema`、`schema_version`、`start_date`、`end_date`、`window`、`days`，其中日期和 `window` 根据当前请求及现有 UTC 查询边界重建。发现额外范围字段、重复或乱序日期、不兼容结构时，不将其拆分写入；若已使用部分缓存，则重新查询原始完整范围并原样返回，可能额外产生一次请求及限频。上游请求失败立即停止，不重试或把错误存为空记录。
+
+登录、参数和饮食日期范围检查先于缓存读取。命中直接返回，不请求上游检查 Key 或会员状态；被 Access 放行的用户均可读取同一账号的缓存。历史修改、删除或补录不会自动反映，重复调用工具也不能强制刷新，需维护者先手动失效。更换训记账号前必须清空全部缓存或切换数据库。
+
+D1 未绑定、读取故障、损坏或不兼容缓存会回源；写入失败仍返回正常上游结果。写入前脱敏已知凭据及凭据字段，并按 UTF-8 检查单行大小（含键列并预留行开销），超过 [D1 的 2,000,000 bytes 限制](https://developers.cloudflare.com/d1/platform/limits/)时跳过写入。
+
+### 手动失效
+
+仅维护者通过 D1 管理操作失效，不新增 MCP 工具或 HTTP 入口。先核对目标数据库和日期；以下命令操作远程缓存，删除条件覆盖所有参数版本，下次查询重新获取并完整保存每日对象：
+
+```sh
+# 单日训练：同时删除普通/完整数据及历史 schema 版本
+npx wrangler d1 execute xunji-mcp-d1 --remote --command "DELETE FROM xunji_cache WHERE data_type = 'training' AND data_date = '2026-11-29'"
+# 饮食日期范围：同时删除有/无明细及历史 schema 版本
+npx wrangler d1 execute xunji-mcp-d1 --remote --command "DELETE FROM xunji_cache WHERE data_type = 'food' AND data_date BETWEEN '2026-11-27' AND '2026-11-29'"
+# 更换训记账号前清空全部历史数据
+npx wrangler d1 execute xunji-mcp-d1 --remote --command "DELETE FROM xunji_cache"
+```
+
+本地验证时将 `--remote` 换成 `--local`。失效与正在进行的查询应错开，避免请求将失效前已取得的数据重新写回。
+
 ## 架构与认证
 
 - **Cloudflare Workers** 托管 `/mcp` Streamable HTTP 端点。
 - **Cloudflare Access for SaaS** 提供 OIDC 登录和访问控制。
 - **Workers OAuth Provider** 向 MCP 客户端提供授权、令牌和客户端注册端点。
 - **Cloudflare KV（`OAUTH_KV`）** 保存 OAuth 状态和令牌数据。
+- **Cloudflare D1（`xunji-mcp-d1`）** 保存单账号训练及饮食历史业务数据。
 - 三个独立的训记 Worker Secret 分别访问固定的官方读取接口。
 
 当前是单个训记账号的个人实例：同一 Worker 配置一组个人训记 Key，所有被 Access 策略放行的用户共用这组凭证。因此只应允许本人或明确受信任的用户登录。
@@ -149,6 +177,7 @@ totalCal = 实际摄入克数 / 100 × ntr.cal
 - Worker 名称与实际项目一致。
 - 创建自己的 KV namespace，并将其绑定为 `OAUTH_KV`。
 - 不要复用仓库示例中的 KV namespace ID。
+- 创建或选择自己的 D1 数据库，将其绑定为 `xunji-mcp-d1`，填写对应 `database_id`，不要复用示例 ID；OAuth 仍使用原 KV。
 
 在 Cloudflare Access 中配置 Access for SaaS OIDC 应用和登录策略。生产回调地址为：
 
@@ -194,8 +223,11 @@ Key 只填写原始值，不添加 `Bearer ` 前缀，不要写入仓库、聊�
 
 ```sh
 npm install
+npx wrangler d1 migrations apply xunji-mcp-d1 --remote
 npm run deploy
 ```
+
+升级现有部署时先在已核对的数据库上执行迁移，再部署 Worker。[迁移](https://developers.cloudflare.com/d1/reference/migrations/)位于 `migrations/`，仅创建缓存表，不读取或修改训记记录。未应用迁移时缓存查询会回退上游，不能视为缓存已启用。
 
 MCP 地址：
 
@@ -210,6 +242,7 @@ https://<worker-name>.<subdomain>.workers.dev/mcp
 ```sh
 npm install
 cp .dev.vars.example .dev.vars
+npx wrangler d1 migrations apply xunji-mcp-d1 --local
 npm run dev
 ```
 
@@ -221,7 +254,7 @@ npm run type-check
 npx wrangler deploy --dry-run
 ```
 
-测试使用合成数据，不读取或修改真实训记记录。
+自动测试使用合成数据及本地 D1，不读取或修改真实训记记录；覆盖上海日期边界、命中及缺口合并、参数隔离、空结果、故障回退、脱敏、超大行和全参数失效。本地测试不等同于远程 Workers + D1 验收。
 
 ## 安全和错误处理
 
